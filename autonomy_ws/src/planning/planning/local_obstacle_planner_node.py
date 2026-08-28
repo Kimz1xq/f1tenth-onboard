@@ -679,27 +679,47 @@ class LocalObstaclePlannerNode(Node):
         active.sort(key=lambda item: item[0])
         return active
 
-    def current_planning_horizon(self):
+    def anticipated_planning_speed(self):
         # The requested top speed is only a ceiling.  Planning every obstacle
         # at that ceiling makes a short track request unrealistically long,
-        # low-curvature transitions which run into unrelated walls. Generate
-        # geometry for the measured speed; candidate curvature below then
-        # produces the physically valid avoidance speed limit.
-        planning_speed = min(
+        # low-curvature transitions which run into unrelated walls, so this
+        # still tracks measured speed rather than jumping straight to the
+        # ceiling. But sizing purely off *current* speed left the horizon
+        # and maneuver geometry undersized while accelerating from a stop
+        # (e.g. right after /control/enable): by the time the car reached
+        # cruise speed it was already on top of the first obstacle (Busan
+        # sim, 2026-08-28). Floor the basis at a fraction of the ceiling so
+        # horizon/geometry are sized for the speed the car will actually
+        # have by the time it gets there, not the transient low speed of
+        # right now.
+        return min(
             self.maximum_planning_speed,
-            max(self.speed, self.minimum_avoidance_speed))
+            max(
+                self.speed,
+                self.minimum_avoidance_speed,
+                0.6 * self.maximum_planning_speed))
+
+    def detection_margin_for(self, planning_speed):
         # An obstacle only enters active_obstacles() after
         # obstacle_confirmation_frames independent scans (see
         # active_obstacles()/scan_callback). That is a fixed wall-clock
         # delay during which the vehicle keeps closing the distance before
-        # any avoidance geometry can even start -- neither horizon term
-        # below otherwise knows this delay exists, so at high planning_speed
-        # a "confirmed" detection can already be past the point a smooth
-        # swerve needed to begin. Budget that distance explicitly.
-        detection_margin = (
+        # any avoidance geometry can even start -- neither horizon nor
+        # maneuver-distance terms otherwise know this delay exists, so at
+        # high planning_speed a "confirmed" detection can already be past
+        # the point a smooth swerve needed to begin. Budget that distance
+        # explicitly, and share it between current_planning_horizon() and
+        # current_avoidance_distances() so the detected-in-time horizon and
+        # the maneuver it triggers agree on how much delay already ate into
+        # the available distance.
+        return (
             planning_speed
             * self.obstacle_confirmation_frames
             * self.scan_process_period)
+
+    def current_planning_horizon(self):
+        planning_speed = self.anticipated_planning_speed()
+        detection_margin = self.detection_margin_for(planning_speed)
         stopping_horizon = speed_dependent_horizon(
             planning_speed,
             self.planning_reaction_time,
@@ -725,12 +745,15 @@ class LocalObstaclePlannerNode(Node):
             max(stopping_horizon, transition_horizon))
 
     def current_avoidance_distances(self, offset=0.0):
-        # Sample geometry independently from the requested velocity ceiling.
         # Ackermann feasibility is checked for every candidate and its
-        # curvature is converted to a speed limit after selection.
-        planning_speed = min(
-            self.maximum_planning_speed,
-            max(self.speed, self.minimum_avoidance_speed))
+        # curvature is converted to a speed limit after selection. Uses the
+        # same anticipated speed and detection_margin as the horizon above
+        # so the maneuver geometry is sized for the speed/delay the car will
+        # actually have when it reaches the obstacle, not its current
+        # (possibly still ramping) speed with zero confirmation-delay
+        # allowance -- see anticipated_planning_speed()/detection_margin_for().
+        planning_speed = self.anticipated_planning_speed()
+        detection_margin = self.detection_margin_for(planning_speed)
         before = max(
             self.avoidance_before,
             min(self.maximum_avoidance_before,
@@ -739,8 +762,14 @@ class LocalObstaclePlannerNode(Node):
             self.avoidance_after,
             min(self.maximum_avoidance_after,
                 planning_speed * self.avoidance_after_time))
+        # detection_margin is added after the maximum_avoidance_before cap,
+        # not inside it: that cap bounds how long a *swerve* geometry is
+        # allowed to be (so a short/tight track can't get an absurdly long
+        # low-curvature transition -- see anticipated_planning_speed()), but
+        # the distance the vehicle covers while a detection is still being
+        # confirmed is a separate physical fact, not more swerve geometry.
         return (
-            min(before, self.maximum_avoidance_before),
+            min(before, self.maximum_avoidance_before) + detection_margin,
             min(after, self.maximum_avoidance_after))
 
     def candidate_is_safe(

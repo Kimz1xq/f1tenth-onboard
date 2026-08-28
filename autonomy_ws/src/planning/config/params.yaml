@@ -36,7 +36,13 @@ local_obstacle_planner_node:
     marker_publish_rate: 5.0
     scan_transform_delay: 0.08
 
-    detection_range: 6.0
+    # Raised from 6.0: with cluster_min_points=4 (see below), a 0.12m-wide
+    # obstacle needs ~6.9m range to produce 4 beam-points at this LiDAR's
+    # angular resolution -- past the old 6.0m hard cutoff (process_scan(),
+    # `ranges <= detection_range`), so it was only ever getting clustered
+    # right at the range boundary with near-zero margin. 8.0m gives ~1m of
+    # slack before that boundary. (Busan sim, 2026-08-28.)
+    detection_range: 8.0
     # Ignore map/scan registration residuals near mapped walls. process_scan()
     # separately adds one diagonal 0.05 m map cell (~0.071 m) as raster
     # tolerance.  A 0.12 m baseline therefore gives an effective nominal gate
@@ -53,7 +59,18 @@ local_obstacle_planner_node:
     map_registration_margin: 0.04
     map_registration_max_extra: 0.25
     cluster_gap: 0.16
-    cluster_min_points: 10
+    # Lowered from 10: the actual root cause of repeated Busan avoidance
+    # collisions in sim was not confirmation latency (already fixed above)
+    # but sensor geometry. scan_fov/scan_beams give ~0.00435 rad/beam. A
+    # 0.12m-wide obstacle (narrower side of the 0.20x0.12m footprint) only
+    # produces 10 beam-points once the car is within ~2.76m of it,
+    # regardless of detection_range/obstacle_lookahead -- but
+    # avoidance_before_time wants ~3.75m of lead distance at 5 m/s (5.25m
+    # at 7 m/s). The object was geometrically undetectable far enough out
+    # to react in time. 4 points are resolvable out to ~6.9m at this
+    # angular resolution, ahead of the required avoidance lead distance
+    # with margin. (Busan sim, 2026-08-28.)
+    cluster_min_points: 4
     cluster_max_diameter: 0.55
     path_obstacle_corridor: 0.55
     obstacle_memory_seconds: 0.5
@@ -62,7 +79,15 @@ local_obstacle_planner_node:
     # tighter map_endpoint_clearance change above pulls in the other
     # direction (more sensitive to real obstacles).
     obstacle_confirmation_frames: 4
-    obstacle_match_distance: 0.35
+    # Raised from 0.35: during a close-range avoidance pass the viewing
+    # angle to the obstacle sweeps fast, and the detected cluster's
+    # centroid estimate can shift by more than 0.35m frame-to-frame. That
+    # broke tracking continuity mid-maneuver in Busan sim testing -- the
+    # same physical obstacle got reassigned a new track id right where the
+    # old one was, resetting locked_offset/retained_avoidance and forcing
+    # a cold-start avoidance decision with almost no distance left to
+    # react. (2026-08-28.)
+    obstacle_match_distance: 0.55
     # 0.20 x 0.12 m obstacle footprint의 외접원에 가까운 기본 반경.
     obstacle_default_radius: 0.11
     obstacle_max_radius: 0.12
@@ -86,7 +111,13 @@ local_obstacle_planner_node:
     # Same tracking reserve used by the simulator's passage validator.
     # Vehicle dimensions and the independent wall/obstacle margins are
     # applied separately, so this value must not double-count them.
-    candidate_clearance_buffer: 0.03
+    # Raised from 0.03: at speed on the Busan raceline (sim, random
+    # 2-obstacle layouts) the planner's chosen avoidance offset repeatedly
+    # matched the sim's own minimum passable gap almost exactly, so any
+    # tracking error at speed clipped the obstacle. This value combines
+    # with obstacle_safety_margin below for total clearance reserve.
+    # (2026-08-28.)
+    candidate_clearance_buffer: 0.06
     avoidance_before_distance: 1.80
     avoidance_after_distance: 1.10
     maximum_avoidance_before_distance: 4.0
@@ -102,7 +133,9 @@ local_obstacle_planner_node:
     # Ackermann geometric feasibility: kappa <= tan(delta_max) / wheelbase.
     wheelbase: 0.324
     max_steering_angle: 0.4189
-    obstacle_safety_margin: 0.01
+    # Raised from 0.01 alongside candidate_clearance_buffer above -- see
+    # that comment. Combined ~0.14m reserve instead of ~0.04m. (2026-08-28.)
+    obstacle_safety_margin: 0.08
 
     # Performance-oriented AEB: confirmed dense clusters only.  Physical
     # footprint collision and no-feasible-path stops remain unchanged.
